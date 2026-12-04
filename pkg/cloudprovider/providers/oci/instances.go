@@ -61,7 +61,9 @@ func (cp *CloudProvider) getCompartmentIDByInstanceID(instanceID string) (string
 	for _, node := range nodeList {
 		providerID, err := MapProviderIDToResourceID(node.Spec.ProviderID)
 		if err != nil {
-			return "", errors.New("Failed to map providerID to instanceID")
+			// A node without an OCI provider ID (not initialized yet, or owned by another
+			// provider) cannot be the instance we look for; skip it instead of failing the lookup.
+			continue
 		}
 		if providerID == instanceID {
 			if compartmentID, ok := node.Annotations[CompartmentIDAnnotation]; ok {
@@ -74,12 +76,11 @@ func (cp *CloudProvider) getCompartmentIDByInstanceID(instanceID string) (string
 	return "", errors.New("compartmentID annotation missing in the node. Would retry")
 }
 
-func (cp *CloudProvider) extractNodeAddresses(ctx context.Context, instanceID string) ([]api.NodeAddress, error) {
+// extractNodeAddresses returns the addresses of the instance. The caller resolves its compartment
+// and the IP families of its node: from the node itself when it knows it (NodeAddresses), or by
+// looking the node up by provider ID (NodeAddressesByProviderID).
+func (cp *CloudProvider) extractNodeAddresses(ctx context.Context, instanceID, compartmentID string, nodeIpFamily []string) ([]api.NodeAddress, error) {
 	var addresses []api.NodeAddress
-	compartmentID, err := cp.getCompartmentIDByInstanceID(instanceID)
-	if err != nil {
-		return nil, err
-	}
 
 	vnic, err := cp.client.Compute().GetPrimaryVNICForInstance(ctx, compartmentID, instanceID)
 	if err != nil {
@@ -104,10 +105,6 @@ func (cp *CloudProvider) extractNodeAddresses(ctx context.Context, instanceID st
 			return nil, errors.Errorf("instance has invalid public address: %q", *vnic.PublicIp)
 		}
 		addresses = append(addresses, api.NodeAddress{Type: api.NodeExternalIP, Address: ip.String()})
-	}
-	nodeIpFamily, err := cp.getNodeIpFamily(instanceID)
-	if err != nil {
-		return nil, err
 	}
 	if contains(nodeIpFamily, IPv6) {
 		if vnic.Ipv6Addresses != nil {
@@ -156,10 +153,6 @@ func (cp *CloudProvider) extractNodeAddresses(ctx context.Context, instanceID st
 					addresses = append(addresses, api.NodeAddress{Type: api.NodeExternalIP, Address: ip.String()})
 				}
 			}
-		}
-		nodeIpFamily, err := cp.getNodeIpFamily(instanceID)
-		if err != nil {
-			return nil, err
 		}
 		if contains(nodeIpFamily, IPv6) {
 			if vnic.Ipv6Addresses != nil {
@@ -218,15 +211,11 @@ func (cp *CloudProvider) getNodeIpFamily(instanceId string) ([]string, error) {
 	for _, node := range nodeList {
 		providerID, err := MapProviderIDToResourceID(node.Spec.ProviderID)
 		if err != nil {
-			return nodeIpFamily, errors.New("Failed to map providerID to instanceID")
+			// See getCompartmentIDByInstanceID: such a node is not the one we look for.
+			continue
 		}
 		if providerID == instanceId {
-			if _, ok := node.Labels[IPv4NodeIPFamilyLabel]; ok {
-				nodeIpFamily = append(nodeIpFamily, IPv4)
-			}
-			if _, ok := node.Labels[IPv6NodeIPFamilyLabel]; ok {
-				nodeIpFamily = append(nodeIpFamily, IPv6)
-			}
+			nodeIpFamily = nodeIpFamilyFromLabels(node)
 			break
 		}
 	}
@@ -234,6 +223,19 @@ func (cp *CloudProvider) getNodeIpFamily(instanceId string) ([]string, error) {
 		cp.logger.Debugf("NodeIpFamily is %s for instance id %s", strings.Join(nodeIpFamily, ","), instanceId)
 	}
 	return nodeIpFamily, nil
+}
+
+// nodeIpFamilyFromLabels returns the IP families set on the node by the
+// oci.oraclecloud.com/ip-family-ipv4 and oci.oraclecloud.com/ip-family-ipv6 labels.
+func nodeIpFamilyFromLabels(node *api.Node) []string {
+	nodeIpFamily := []string{}
+	if _, ok := node.Labels[IPv4NodeIPFamilyLabel]; ok {
+		nodeIpFamily = append(nodeIpFamily, IPv4)
+	}
+	if _, ok := node.Labels[IPv6NodeIPFamilyLabel]; ok {
+		nodeIpFamily = append(nodeIpFamily, IPv6)
+	}
+	return nodeIpFamily
 }
 
 // NodeAddresses returns the addresses of the specified instance.
@@ -246,13 +248,34 @@ func (cp *CloudProvider) NodeAddresses(ctx context.Context, name types.NodeName)
 	nodeName := mapNodeNameToInstanceName(name)
 	compartmentID, err := cp.getCompartmentIDByNodeName(nodeName)
 	if err != nil {
-		return nil, errors.Wrap(err, "error getting CompartmentID from Node Name")
+		// Not annotated yet (the node info controller has not seen the node): search the
+		// cluster's compartment, as InstanceID does.
+		if cp.config.CompartmentID == "" {
+			return nil, errors.Wrap(err, "error getting CompartmentID from Node Name")
+		}
+		compartmentID = cp.config.CompartmentID
 	}
-	inst, err := cp.client.Compute().GetInstanceByNodeName(ctx, compartmentID, cp.config.VCNID, mapNodeNameToInstanceName(name))
+	inst, err := cp.client.Compute().GetInstanceByNodeName(ctx, compartmentID, cp.config.VCNID, nodeName)
 	if err != nil {
 		return nil, errors.Wrap(err, "GetInstanceByNodeName")
 	}
-	return cp.extractNodeAddresses(ctx, *inst.Id)
+	if inst.CompartmentId != nil && *inst.CompartmentId != "" {
+		compartmentID = *inst.CompartmentId
+	}
+
+	// The node is known by name here, so read its labels directly instead of mapping the instance
+	// back to a node by provider ID, which a node being initialized does not have yet.
+	var nodeIpFamily []string
+	node, err := cp.NodeLister.Get(nodeName)
+	if err == nil {
+		nodeIpFamily = nodeIpFamilyFromLabels(node)
+	} else {
+		nodeIpFamily, err = cp.getNodeIpFamily(*inst.Id)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return cp.extractNodeAddresses(ctx, *inst.Id, compartmentID, nodeIpFamily)
 }
 
 // NodeAddressesByProviderID returns the addresses of the specified instance.
@@ -268,7 +291,15 @@ func (cp *CloudProvider) NodeAddressesByProviderID(ctx context.Context, provider
 		return nil, errors.Wrap(err, "MapProviderIDToResourceOCID")
 	}
 
-	return cp.extractNodeAddresses(ctx, resourceID)
+	compartmentID, err := cp.getCompartmentIDByInstanceID(resourceID)
+	if err != nil {
+		return nil, err
+	}
+	nodeIpFamily, err := cp.getNodeIpFamily(resourceID)
+	if err != nil {
+		return nil, err
+	}
+	return cp.extractNodeAddresses(ctx, resourceID, compartmentID, nodeIpFamily)
 }
 
 // InstanceID returns the cloud provider ID of the node with the specified NodeName.
