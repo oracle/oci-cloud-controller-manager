@@ -16,6 +16,7 @@ package flexcidr
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -253,8 +254,8 @@ func TestGetFlexCidrList(t *testing.T) {
 	}
 	f := &FlexCIDR{Logger: testLogger(), ClusterIpFamily: IpFamily{IPv4: "IPv4", IPv6: "IPv6"}, OciCoreClient: fakeClient}
 
-	cidrs, ok := f.GetFlexCidrList("vnic")
-	assert.True(t, ok)
+	cidrs, err := f.GetFlexCidrList("vnic")
+	assert.NoError(t, err)
 	assert.ElementsMatch(t, []string{"10.0.0.10/30", "2001:db8::10/116"}, cidrs)
 }
 
@@ -347,7 +348,7 @@ func TestGetOrCreateFlexCidrList(t *testing.T) {
 		OciCoreClient:     fakeClient,
 	}
 
-	cidrs, err := f.GetOrCreateFlexCidrList("vnic")
+	cidrs, err := f.GetOrCreateFlexCidrList("vnic", nil)
 	assert.NoError(t, err)
 	assert.ElementsMatch(t, []string{"10.0.1.5/22", "2001:db8::7/116"}, cidrs)
 }
@@ -381,7 +382,7 @@ func TestGetOrCreateFlexCidrListCreatesFamiliesInParallel(t *testing.T) {
 		err   error
 	)
 	go func() {
-		cidrs, err = f.GetOrCreateFlexCidrList("vnic")
+		cidrs, err = f.GetOrCreateFlexCidrList("vnic", nil)
 		close(done)
 	}()
 
@@ -429,7 +430,7 @@ func TestGetOrCreateFlexCidrListRejectsInvalidExistingCIDRs(t *testing.T) {
 		OciCoreClient:   fakeClient,
 	}
 
-	_, err := f.GetOrCreateFlexCidrList("vnic")
+	_, err := f.GetOrCreateFlexCidrList("vnic", nil)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid")
 }
@@ -442,4 +443,59 @@ func TestParsePrimaryVnicConfigCIDRBlocksOrderIndependent(t *testing.T) {
 		assert.Equal(t, 16, *cfg.IPCount)
 	}
 	assert.Equal(t, []string{"2001:db8::/64", "10.0.0.0/24"}, cfg.CIDRBlocks)
+}
+
+func TestGetFlexCidrListReturnsListError(t *testing.T) {
+	fakeClient := &testOciCoreClient{listPrivateIpsErr: errors.New("rate limited(read) for operation: ListPrivateIps")}
+	f := &FlexCIDR{Logger: testLogger(), ClusterIpFamily: IpFamily{IPv4: "IPv4"}, OciCoreClient: fakeClient}
+
+	_, err := f.GetFlexCidrList("vnic")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "rate limited")
+}
+
+// A failed list must not be taken for "nothing allocated": that allocated a second pod CIDR on
+// VNICs that already had one.
+func TestGetOrCreateFlexCidrListDoesNotCreateWhenListFails(t *testing.T) {
+	ipCount := 32
+	pfx4 := 27
+	fakeClient := &testOciCoreClient{
+		listPrivateIpsErr:   errors.New("rate limited(read) for operation: ListPrivateIps"),
+		createPrivateIpResp: core.PrivateIp{IpAddress: common.String("10.0.1.32"), CidrPrefixLength: &pfx4},
+	}
+	f := &FlexCIDR{
+		Logger:            testLogger(),
+		PrimaryVnicConfig: PrimaryVnicConfig{IPCount: &ipCount},
+		ClusterIpFamily:   IpFamily{IPv4: "IPv4"},
+		OciCoreClient:     fakeClient,
+	}
+
+	_, err := f.GetOrCreateFlexCidrList("vnic", []string{"10.0.1.0/27"})
+	assert.Error(t, err)
+	assert.Nil(t, fakeClient.lastCreatePrivate, "no private IP may be created after a failed list")
+}
+
+// A node whose pod CIDR is on its VNIC is done, even when the VNIC carries extra pod-cidr
+// private IPs: those are not in use and must not fail the node.
+func TestGetOrCreateFlexCidrListKeepsNodePodCIDRsDespiteExtras(t *testing.T) {
+	pfx4 := 27
+	tag := map[string]string{podCIDRTag: "true"}
+	fakeClient := &testOciCoreClient{
+		listPrivateIpsResp: []core.PrivateIp{
+			{IpAddress: common.String("10.0.1.64"), CidrPrefixLength: &pfx4, FreeformTags: tag},
+			{IpAddress: common.String("10.0.1.0"), CidrPrefixLength: &pfx4, FreeformTags: tag},
+			{IpAddress: common.String("10.0.1.96"), CidrPrefixLength: &pfx4, FreeformTags: tag},
+		},
+	}
+	f := &FlexCIDR{Logger: testLogger(), ClusterIpFamily: IpFamily{IPv4: "IPv4"}, OciCoreClient: fakeClient}
+
+	cidrs, err := f.GetOrCreateFlexCidrList("vnic", []string{"10.0.1.0/27"})
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"10.0.1.0/27"}, cidrs)
+	assert.Nil(t, fakeClient.lastCreatePrivate)
+
+	// Without a pod CIDR on the node, several candidates stay ambiguous.
+	_, err = f.GetOrCreateFlexCidrList("vnic", nil)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid")
 }

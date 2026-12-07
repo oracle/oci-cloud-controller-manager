@@ -183,7 +183,7 @@ func (fcc *FlexCIDRController) processItem(key string) error {
 		OciCoreClient:     fcc.ociClient.Networking(nil),
 	}
 
-	flexCIDRs, err := flexCIDRManager.GetOrCreateFlexCidrList(*primaryVNIC.Id)
+	flexCIDRs, err := flexCIDRManager.GetOrCreateFlexCidrList(*primaryVNIC.Id, node.Spec.PodCIDRs)
 	if err != nil {
 		return err
 	}

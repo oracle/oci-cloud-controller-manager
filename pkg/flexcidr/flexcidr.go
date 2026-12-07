@@ -141,6 +141,35 @@ func StringSlicesEqualIgnoreOrder(a, b []string) bool {
 	return true
 }
 
+// containsAll reports whether every element of subset is in set.
+func containsAll(set, subset []string) bool {
+	m := make(map[string]struct{}, len(set))
+	for _, s := range set {
+		m[s] = struct{}{}
+	}
+	for _, s := range subset {
+		if _, ok := m[s]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// difference returns the elements of a that are not in b.
+func difference(a, b []string) []string {
+	m := make(map[string]struct{}, len(b))
+	for _, s := range b {
+		m[s] = struct{}{}
+	}
+	var out []string
+	for _, s := range a {
+		if _, ok := m[s]; !ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func Ipv4PrefixFromCount(ipCount int) (int, error) {
 	if ipCount <= 0 || (ipCount&(ipCount-1)) != 0 {
 		return 0, fmt.Errorf("ipCount must be a power of 2, got %d", ipCount)
@@ -265,7 +294,10 @@ func (f *FlexCIDR) ValidateFlexCidrList(flexCidrs []string) bool {
 	return true
 }
 
-func (f *FlexCIDR) GetFlexCidrList(primaryVnicID string) ([]string, bool) {
+// GetFlexCidrList returns the pod CIDRs allocated on the VNIC (private IPs and IPv6 prefixes
+// tagged pod-cidr). An empty list with a nil error means none are allocated; when listing fails
+// the error is returned, so that a failed list is never taken for "nothing allocated yet".
+func (f *FlexCIDR) GetFlexCidrList(primaryVnicID string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), listTimeout)
 	defer cancel()
 
@@ -274,10 +306,7 @@ func (f *FlexCIDR) GetFlexCidrList(primaryVnicID string) ([]string, bool) {
 	if f.ClusterIpFamily.IPv4 != "" {
 		privateIPs, err := f.OciCoreClient.ListPrivateIps(ctx, primaryVnicID)
 		if err != nil {
-			if f.Logger != nil {
-				f.Logger.Errorf("failed to list private IPs for VNIC %s: %v", primaryVnicID, err)
-			}
-			return flexCidrs, false
+			return nil, fmt.Errorf("failed to list private IPs for VNIC %s: %w", primaryVnicID, err)
 		}
 
 		for _, privateIP := range privateIPs {
@@ -290,10 +319,7 @@ func (f *FlexCIDR) GetFlexCidrList(primaryVnicID string) ([]string, bool) {
 	if f.ClusterIpFamily.IPv6 != "" {
 		ipv6s, err := f.OciCoreClient.ListIpv6s(ctx, primaryVnicID)
 		if err != nil {
-			if f.Logger != nil {
-				f.Logger.Errorf("failed to list IPv6s for VNIC %s: %v", primaryVnicID, err)
-			}
-			return flexCidrs, false
+			return nil, fmt.Errorf("failed to list IPv6s for VNIC %s: %w", primaryVnicID, err)
 		}
 
 		for _, ipv6 := range ipv6s {
@@ -303,7 +329,7 @@ func (f *FlexCIDR) GetFlexCidrList(primaryVnicID string) ([]string, bool) {
 		}
 	}
 
-	return flexCidrs, len(flexCidrs) > 0
+	return flexCidrs, nil
 }
 
 func (f *FlexCIDR) CreateFlexCidr(primaryVnicID string, isIPv4 bool, isIPv6 bool) (string, error) {
@@ -383,13 +409,28 @@ func (f *FlexCIDR) CreateFlexCidr(primaryVnicID string, isIPv4 bool, isIPv6 bool
 	return flexCidr, nil
 }
 
-func (f *FlexCIDR) GetOrCreateFlexCidrList(primaryVnicID string) ([]string, error) {
+// GetOrCreateFlexCidrList returns the node's pod CIDRs on the VNIC, allocating them only when the
+// VNIC has none. nodePodCIDRs are the node's current Node.spec.podCIDRs: when all of them are
+// already on the VNIC they are the answer, and any other pod-cidr private IPs on the VNIC are
+// reported, not counted against the node.
+func (f *FlexCIDR) GetOrCreateFlexCidrList(primaryVnicID string, nodePodCIDRs []string) ([]string, error) {
 	var flexCidrs []string
 
-	existingFlexCIDRs, ok := f.GetFlexCidrList(primaryVnicID)
-	if ok {
+	existingFlexCIDRs, err := f.GetFlexCidrList(primaryVnicID)
+	if err != nil {
+		// Never allocate on a failed list: the VNIC may well have its pod CIDRs already.
+		return nil, err
+	}
+	if len(existingFlexCIDRs) > 0 {
 		if f.Logger != nil {
 			f.Logger.Infof("flexCidrs %v already exist on primary VNIC %s", existingFlexCIDRs, primaryVnicID)
+		}
+		if len(nodePodCIDRs) > 0 && containsAll(existingFlexCIDRs, nodePodCIDRs) {
+			if len(existingFlexCIDRs) > len(nodePodCIDRs) && f.Logger != nil {
+				f.Logger.Warnf("primary VNIC %s has pod CIDRs %v besides the node's %v; they are not in use and can be deleted",
+					primaryVnicID, difference(existingFlexCIDRs, nodePodCIDRs), nodePodCIDRs)
+			}
+			return nodePodCIDRs, nil
 		}
 		if f.ValidateFlexCidrList(existingFlexCIDRs) {
 			return existingFlexCIDRs, nil
