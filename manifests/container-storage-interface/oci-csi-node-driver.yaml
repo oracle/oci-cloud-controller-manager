@@ -93,7 +93,6 @@ kind: DaemonSet
 metadata:
   annotations:
     deprecated.daemonset.template.generation: "1"
-  generation: 1
   name: csi-oci-node
   namespace: kube-system
 spec:
@@ -224,7 +223,6 @@ spec:
       hostNetwork: true
       restartPolicy: Always
       schedulerName: default-scheduler
-      serviceAccount: csi-oci-node-sa
       serviceAccountName: csi-oci-node-sa
       terminationGracePeriodSeconds: 30
       tolerations:

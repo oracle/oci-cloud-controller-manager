@@ -3,7 +3,6 @@ kind: Deployment
 metadata:
   annotations:
     deprecated.daemonset.template.generation: "1"
-  generation: 1
   name: csi-oci-controller
   namespace: kube-system
 spec:
@@ -143,7 +142,6 @@ spec:
         - name: image-pull-secret
       restartPolicy: Always
       schedulerName: default-scheduler
-      serviceAccount: csi-oci-node-sa
       serviceAccountName: csi-oci-node-sa
       terminationGracePeriodSeconds: 30
       tolerations:
