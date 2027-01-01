@@ -12298,3 +12298,36 @@ func TestIsSkipPrivateIP_NLB(t *testing.T) {
 		})
 	}
 }
+
+func TestGetHealthCheckRetriesAndTimeoutValidation(t *testing.T) {
+	annotations := []struct {
+		name    string
+		lbType  string
+		retries string
+		timeout string
+	}{
+		{name: "load balancer", lbType: "lb", retries: ServiceAnnotationLoadBalancerHealthCheckRetries, timeout: ServiceAnnotationLoadBalancerHealthCheckTimeout},
+		{name: "network load balancer", lbType: "nlb", retries: ServiceAnnotationNetworkLoadBalancerHealthCheckRetries, timeout: ServiceAnnotationNetworkLoadBalancerHealthCheckTimeout},
+	}
+	for _, a := range annotations {
+		for _, value := range []string{"0", "-1"} {
+			svc := &v1.Service{}
+			svc.Annotations = map[string]string{ServiceAnnotationLoadBalancerType: a.lbType, a.retries: value}
+			if got, err := getHealthCheckRetries(svc); err == nil {
+				t.Errorf("%s retries %q: got %d, want error", a.name, value, got)
+			}
+			svc.Annotations = map[string]string{ServiceAnnotationLoadBalancerType: a.lbType, a.timeout: value}
+			if got, err := getHealthCheckTimeout(svc); err == nil {
+				t.Errorf("%s timeout %q: got %d, want error", a.name, value, got)
+			}
+		}
+		svc := &v1.Service{}
+		svc.Annotations = map[string]string{ServiceAnnotationLoadBalancerType: a.lbType, a.retries: "3", a.timeout: "5000"}
+		if got, err := getHealthCheckRetries(svc); err != nil || got != 3 {
+			t.Errorf("%s retries: got %d, err %v, want 3, nil", a.name, got, err)
+		}
+		if got, err := getHealthCheckTimeout(svc); err != nil || got != 5000 {
+			t.Errorf("%s timeout: got %d, err %v, want 5000, nil", a.name, got, err)
+		}
+	}
+}
