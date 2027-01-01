@@ -948,6 +948,9 @@ func getHealthCheckRetries(svc *v1.Service) (int, error) {
 		if err != nil {
 			return -1, fmt.Errorf("invalid value: %s provided for annotation: %s", annotationValue, annotationString)
 		}
+		if rInt <= 0 {
+			return -1, fmt.Errorf("invalid value: %s provided for annotation: %s, value must be greater than zero", annotationValue, annotationString)
+		}
 		retries = rInt
 	}
 	return retries, nil
@@ -1012,6 +1015,9 @@ func getHealthCheckTimeout(svc *v1.Service) (int, error) {
 		tInt, err := strconv.Atoi(annotationValue)
 		if err != nil {
 			return -1, fmt.Errorf("invalid value: %s provided for annotation: %s", annotationValue, annotationString)
+		}
+		if tInt <= 0 {
+			return -1, fmt.Errorf("invalid value: %s provided for annotation: %s, value must be greater than zero", annotationValue, annotationString)
 		}
 		timeoutInMillis = tInt
 	}
